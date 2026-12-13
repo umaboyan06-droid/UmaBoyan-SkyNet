@@ -25,17 +25,10 @@
 
 import { Pool } from 'pg';
 import { env } from '../env';
+import { assertValidDbSchema } from './schema-name';
 
 const DATABASE_URL = env.DATABASE_URL;
-const DB_SCHEMA = env.DB_SCHEMA;
-
-// Schema names are SQL identifiers and cannot be bound as parameters, so the
-// value is interpolated into the startup `search_path`. Validate it once so it
-// can never carry an injection payload (defense-in-depth even though it is
-// env-sourced).
-if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(DB_SCHEMA)) {
-  throw new Error(`Invalid DB_SCHEMA "${DB_SCHEMA}": must be a plain SQL identifier`);
-}
+const DB_SCHEMA = assertValidDbSchema(env.DB_SCHEMA);
 
 export const POOL_CONFIG = {
   max: env.DB_POOL_MAX,

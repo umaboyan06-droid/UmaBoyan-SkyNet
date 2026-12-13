@@ -67,8 +67,8 @@ export async function GET() {
       {
         status: 'down',
         checks: {
-          db: { status: 'fail', detail: String(err) },
-          db_write: { status: 'fail', detail: String(err) },
+          db: { status: 'fail', detail: 'health check failed' },
+          db_write: { status: 'fail', detail: 'health check failed' },
           ws: { status: 'fail' },
           jobs: { status: 'fail' },
           ingestion: { status: 'fail' },

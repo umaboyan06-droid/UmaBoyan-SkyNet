@@ -54,8 +54,69 @@ function jsonLog(level: LogLevel, message: string, context?: Record<string, unkn
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const WORKER_METRICS_PORT = parseInt(process.env.WORKER_METRICS_PORT || '9108', 10);
+const WORKER_SHUTDOWN_TIMEOUT_MS = parseInt(process.env.WORKER_SHUTDOWN_TIMEOUT_MS || '10000', 10);
 
-async function main(): Promise<void> {
+export interface WorkerShutdownDeps {
+  stopBackgroundJobs: () => Promise<void>;
+  closePool: () => Promise<void>;
+  log: (level: LogLevel, message: string, context?: Record<string, unknown>) => void;
+  timeoutMs?: number;
+  exit?: (code: number) => void;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+export function createWorkerShutdown(deps: WorkerShutdownDeps): (signal: string) => Promise<void> {
+  let shutdownPromise: Promise<void> | null = null;
+  const timeoutMs = deps.timeoutMs ?? WORKER_SHUTDOWN_TIMEOUT_MS;
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+  const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((timer: ReturnType<typeof setTimeout>) => clearTimeout(timer));
+
+  return (signal: string): Promise<void> => {
+    if (shutdownPromise) {
+      deps.log('warn', 'worker_shutdown_already_in_progress', { signal });
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      deps.log('info', 'worker_shutdown', { signal });
+      let timedOut = false;
+      const forceExitTimer = setTimer(() => {
+        timedOut = true;
+        deps.log('error', 'worker_shutdown_timeout', { timeoutMs });
+        exit(1);
+      }, timeoutMs);
+      (forceExitTimer as { unref?: () => void }).unref?.();
+
+      try {
+        await deps.stopBackgroundJobs();
+      } catch (err) {
+        deps.log('error', 'worker_shutdown_error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // Close DB resources only after the final heartbeat/write path completes.
+      try {
+        await deps.closePool();
+      } catch (err) {
+        deps.log('error', 'worker_pool_close_error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      clearTimer(forceExitTimer);
+      if (!timedOut) {
+        exit(0);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
+export async function main(): Promise<void> {
   if (!DATABASE_URL) {
     jsonLog('fatal', 'DATABASE_URL environment variable is required');
     process.exit(1);
@@ -80,6 +141,7 @@ async function main(): Promise<void> {
 
   const { startBackgroundJobs, stopBackgroundJobs, getJobStatus } = await import('./services/background-jobs');
   const { startMetricsHttpServer } = await import('./lib/metrics-http');
+  const { closePool } = await import('./lib/db/pool');
 
   startBackgroundJobs();
   startMetricsHttpServer({ port: WORKER_METRICS_PORT, service: 'skynet-worker', log: jsonLog });
@@ -88,25 +150,23 @@ async function main(): Promise<void> {
     jobs: getJobStatus().filter((j) => j.running).map((j) => j.name),
   });
 
-  const shutdown = (signal: string) => {
-    jsonLog('info', 'worker_shutdown', { signal });
-    try {
-      stopBackgroundJobs();
-    } catch (err) {
-      jsonLog('error', 'worker_shutdown_error', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    // Give the best-effort heartbeat write a moment to flush.
-    setTimeout(() => process.exit(0), 250).unref?.();
-  };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  const shutdown = createWorkerShutdown({
+    stopBackgroundJobs,
+    closePool,
+    log: jsonLog,
+    timeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS,
+  });
+
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void shutdown('SIGINT'); });
 }
 
-main().catch((err) => {
-  jsonLog('fatal', 'worker_start_failed', {
-    error: err instanceof Error ? err.message : String(err),
+const isDirectRun = typeof process.argv[1] === 'string' && /worker\.(ts|js)$/.test(process.argv[1]);
+if (isDirectRun) {
+  main().catch((err) => {
+    jsonLog('fatal', 'worker_start_failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
   });
-  process.exit(1);
-});
+}

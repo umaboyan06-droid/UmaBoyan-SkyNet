@@ -99,12 +99,21 @@ describe('health checks', () => {
     expect((res.detail as any).state).toBe('running');
   });
 
-  it('reports worker degraded when heartbeat is stale', async () => {
+  it('reports worker degraded when heartbeat is warning-stale', async () => {
+    mockGetWorkerHealth.mockResolvedValueOnce({
+      lastHeartbeatAt: new Date(Date.now() - 150 * 1000).toISOString(), ageSeconds: 150, runningJobs: 4, status: 'degraded', state: 'running',
+    });
+    const res = await checkBackgroundJobs();
+    expect(res.status).toBe('degraded');
+    expect((res.detail as any).age_seconds).toBe(150);
+  });
+
+  it('reports worker fail when heartbeat is critically stale', async () => {
     mockGetWorkerHealth.mockResolvedValueOnce({
       lastHeartbeatAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(), ageSeconds: 600, runningJobs: 4, status: 'down', state: 'running',
     });
     const res = await checkBackgroundJobs();
-    expect(res.status).toBe('degraded');
+    expect(res.status).toBe('fail');
     expect((res.detail as any).age_seconds).toBe(600);
   });
 
@@ -172,7 +181,7 @@ describe('buildHealthPayload', () => {
     expect(payload.status).toBe('degraded');
   });
 
-  it('degrades overall status when worker heartbeat is stale/down while DB is healthy', async () => {
+  it('degrades overall status when worker heartbeat is critically stale while DB and ingestion are healthy', async () => {
     mockQuery.mockResolvedValueOnce({ rows: [{ node_count: '2' }] }); // db
     mockQuery.mockResolvedValueOnce({ rows: [{ checked_at: new Date().toISOString() }], rowCount: 1 }); // db_write
     mockGetWorkerHealth.mockResolvedValue({ lastHeartbeatAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(), ageSeconds: 600, runningJobs: 2, status: 'down', state: 'running' });
@@ -181,10 +190,10 @@ describe('buildHealthPayload', () => {
     mockGetSelfMetricRows.mockResolvedValueOnce({ rows: [], storageReady: true });
 
     const payload = await buildHealthPayload();
-    expect(payload.checks.jobs.status).toBe('degraded');
+    expect(payload.checks.jobs.status).toBe('fail');
     expect(payload.components.worker).toBe('down');
     expect(payload.checks.ingestion.status).toBe('ok');
-    expect(payload.status).toBe('degraded');
+    expect(payload.status).toBe('degraded'); // 503 degraded, not 500 down (DB is healthy)
   });
 
   it('degrades overall status when worker heartbeat retrieval fails', async () => {
@@ -210,10 +219,10 @@ describe('checkMetricsIngestion failure handling', () => {
     mockQuery.mockReset();
   });
 
-  it('returns degraded when metrics query fails', async () => {
+  it('returns degraded when metrics query fails without exposing raw DB error', async () => {
     mockQuery.mockRejectedValueOnce(new Error('db down'));
     const res = await checkMetricsIngestion();
     expect(res.status).toBe('degraded');
-    expect(String(res.detail)).toContain('db down');
+    expect(res.detail).toBe('failed to read ingestion freshness');
   });
 });

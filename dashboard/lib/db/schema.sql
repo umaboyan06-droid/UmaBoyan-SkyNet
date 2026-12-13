@@ -18,7 +18,6 @@
 -- PostgreSQL database dump
 --
 
-\restrict 3Qto6fj5j1wPUacrEHw6HxqvJkSkqbvs2BgsgoQw8Ewbg07hhoP4HV9XkqNPoXa
 
 -- Dumped from database version 16.14
 -- Dumped by pg_dump version 16.14
@@ -13620,6 +13619,3 @@ ALTER TABLE ONLY skynet.whale_flow_events
 --
 -- PostgreSQL database dump complete
 --
-
-\unrestrict 3Qto6fj5j1wPUacrEHw6HxqvJkSkqbvs2BgsgoQw8Ewbg07hhoP4HV9XkqNPoXa
-

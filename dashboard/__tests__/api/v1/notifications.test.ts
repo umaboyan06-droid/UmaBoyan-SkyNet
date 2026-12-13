@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/v1/notifications/route';
 import { createMockRequest, createAuthenticatedRequest, mockQuery, mockPgPool } from '@/lib/test-utils';
 
@@ -75,6 +76,44 @@ describe('POST /api/v1/notifications', () => {
 
     const res = await POST(req);
     expect(res.status).toBe(400);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 for malformed JSON body', async () => {
+    const req = new NextRequest('http://localhost/api/v1/notifications', {
+      method: 'POST',
+      headers: new Headers({
+        'content-type': 'application/json',
+        authorization: 'Bearer test_master_key_12345',
+      }),
+      body: '{not valid json',
+    });
+
+    const res = await POST(req);
+    const data = await res.json();
+
+    expect(res.status).toBe(400);
+    expect(data.code).toBe('BAD_REQUEST');
+    expect(data.error).toBe('Invalid JSON body');
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 for empty request body', async () => {
+    const req = new NextRequest('http://localhost/api/v1/notifications', {
+      method: 'POST',
+      headers: new Headers({
+        'content-type': 'application/json',
+        authorization: 'Bearer test_master_key_12345',
+      }),
+      body: '',
+    });
+
+    const res = await POST(req);
+    const data = await res.json();
+
+    expect(res.status).toBe(400);
+    expect(data.code).toBe('BAD_REQUEST');
+    expect(data.error).toBe('Invalid JSON body');
     expect(mockQuery).not.toHaveBeenCalled();
   });
 

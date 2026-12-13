@@ -35,7 +35,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return badRequestResponse('Invalid JSON body');
+    }
+
     const validation = NotificationBodySchema.safeParse(body);
     if (!validation.success) {
       return badRequestResponse(`Validation failed: ${validation.error.errors.map(e => e.message).join(', ')}`);

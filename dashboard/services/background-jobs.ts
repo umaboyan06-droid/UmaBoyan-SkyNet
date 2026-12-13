@@ -1829,15 +1829,17 @@ function getRunningJobCount(): number {
   return getJobStatus().filter((j) => j.running).length;
 }
 
-async function recordWorkerHeartbeat(state: 'running' | 'stopped'): Promise<void> {
+async function recordWorkerHeartbeat(state: 'running' | 'stopped'): Promise<boolean> {
   try {
     await recordSelfMetric(SELF_METRIC.WORKER_HEARTBEAT, getRunningJobCount(), {
       state,
       pid: process.pid,
       timestamp: new Date().toISOString(),
     });
+    return true;
   } catch {
     // self-monitoring must never break jobs
+    return false;
   }
 }
 
@@ -1894,7 +1896,7 @@ export function startBackgroundJobs(): void {
  * job's module-level stop function runs and all job-monitor-managed timers
  * are cleared.
  */
-export function stopBackgroundJobs(): void {
+export async function stopBackgroundJobs(): Promise<void> {
   logger.info('Stopping background jobs...');
 
   for (const job of jobs) {
@@ -1912,7 +1914,10 @@ export function stopBackgroundJobs(): void {
 
   stopAllManagedJobs();
   stopWorkerHeartbeat();
-  void recordWorkerHeartbeat('stopped');
+  const heartbeatPersisted = await recordWorkerHeartbeat('stopped');
+  if (!heartbeatPersisted) {
+    logger.warn('Worker shutdown heartbeat could not be persisted');
+  }
   logger.info('Background jobs stopped');
 }
 

@@ -22,6 +22,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { logger } from '../logger';
 import { env } from '../env';
+import { assertValidDbSchema } from './schema-name';
 
 // =============================================================================
 // Types
@@ -45,7 +46,7 @@ interface MigrationRecord {
 // =============================================================================
 
 const MIGRATIONS_DIR = env.MIGRATIONS_DIR ?? path.join(process.cwd(), 'migrations');
-const DB_SCHEMA = env.DB_SCHEMA;
+const DB_SCHEMA = assertValidDbSchema(env.DB_SCHEMA);
 
 // =============================================================================
 // Migration Table Setup

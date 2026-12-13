@@ -128,7 +128,8 @@ describe('GET /api/v1/health beacon (#690)', () => {
     expect(data.status).toBe('degraded');
     expect(data.checks.db.status).toBe('ok');
     expect(data.checks.db_write.status).toBe('fail');
-    expect(String(data.checks.db_write.detail)).toContain('permission denied');
+    expect(data.checks.db_write.detail).toBe('database write check failed');
+    expect(String(data.checks.db_write.detail)).not.toContain('permission denied');
     expect(data.components.database).toBe('up');
     expect(data.components.db_write).toBe('down');
   });

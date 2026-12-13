@@ -103,7 +103,7 @@ export async function checkDatabase(): Promise<CheckResult> {
     return {
       status: 'fail',
       latency_ms: Date.now() - start,
-      detail: String(err),
+      detail: 'database check failed',
     };
   }
 }
@@ -180,7 +180,7 @@ export async function checkDatabaseWrite(): Promise<CheckResult> {
     return {
       status: 'fail',
       latency_ms: Date.now() - start,
-      detail: String(err),
+      detail: 'database write check failed',
     };
   }
 }
@@ -249,7 +249,7 @@ export async function checkMetricsIngestion(): Promise<CheckResult> {
     return {
       status: 'degraded',
       latency_ms: Date.now() - start,
-      detail: String(err),
+      detail: 'failed to read ingestion freshness',
     };
   }
 }
@@ -277,7 +277,10 @@ export async function checkBackgroundJobs(workerHealth?: Awaited<ReturnType<type
         detail: 'no worker heartbeat yet',
       };
     }
-    const status: CheckStatus = worker.status === 'up' ? 'ok' : 'degraded';
+    const status: CheckStatus =
+      worker.status === 'up' ? 'ok'
+      : worker.status === 'down' ? 'fail'
+      : 'degraded';
     return {
       status,
       latency_ms: Date.now() - start,
@@ -339,7 +342,8 @@ export async function buildHealthPayload(): Promise<HealthPayload> {
     worker: workerHealth.status,
   };
 
-  // Overall status: any 'fail' → down; any 'degraded' → degraded; else ok.
+  // Overall status: DB read failure => down (500). Other component/check
+  // failures => degraded (503) so public semantics stay stable.
   // A 'down' ingestor means SkyNet is serving stale data — report degraded
   // (the process is alive, the pipeline is not) rather than down.
   //
@@ -356,7 +360,9 @@ export async function buildHealthPayload(): Promise<HealthPayload> {
     dbWrite.status === 'degraded' ||
     ws.status === 'degraded' ||
     jobs.status === 'degraded' ||
+    jobs.status === 'fail' ||
     ingestion.status === 'degraded' ||
+    ingestion.status === 'fail' ||
     components.ingestor === 'down' ||
     components.collector === 'down' ||
     components.worker === 'down'
