@@ -163,3 +163,96 @@ describe('ws-server maxPayload (#1090)', () => {
     expect(ctor?.[0]).toMatch(/maxPayload:\s*parseInt\(process\.env\.WS_MAX_MSG_BYTES \|\| '65536', 10\)/);
   });
 });
+
+describe('ws-server — Origin validation wiring', () => {
+  it('imports and uses the WS origin policy helper', () => {
+    expect(wsServerSource).toContain("from './lib/ws-origin-policy'");
+    expect(wsServerSource).toContain('resolveWsOriginAllowed');
+    expect(wsServerSource).toContain('resolveWsAllowedOriginsConfig');
+  });
+
+  it('resolves WS_ALLOWED_ORIGINS with blank-safe fallback to CORS_ALLOWED_ORIGINS', () => {
+    expect(wsServerSource).toContain('resolveWsAllowedOriginsConfig({');
+    expect(wsServerSource).toContain('WS_ALLOWED_ORIGINS: process.env.WS_ALLOWED_ORIGINS');
+    expect(wsServerSource).toContain('CORS_ALLOWED_ORIGINS: process.env.CORS_ALLOWED_ORIGINS');
+    expect(wsServerSource).not.toMatch(/process\.env\.WS_ALLOWED_ORIGINS\s*\?\?\s*process\.env\.CORS_ALLOWED_ORIGINS/);
+  });
+
+  it('wires verifyClient as async callback before connection handling', () => {
+    expect(wsServerSource).toMatch(/new WebSocketServer\(\{[\s\S]*?verifyClient\s*:\s*\(/);
+    expect(wsServerSource).toMatch(/verifyClient[\s\S]*?callback:\s*\(res:\s*boolean,\s*code\?:\s*number,\s*message\?:\s*string\)\s*=>\s*void/);
+  });
+
+  it('rejects invalid origins with HTTP 403 and generic message', () => {
+    expect(wsServerSource).toContain("finish(false, 403, 'Forbidden')");
+  });
+
+  it('logs rejected origins without exposing auth tokens', () => {
+    expect(wsServerSource).toContain('ws_origin_rejected');
+    expect(wsServerSource).toMatch(/origin:\s*safeForLog\(origin\)/);
+    expect(wsServerSource).not.toMatch(/token:\s*safeForLog/);
+  });
+});
+
+describe('ws-server — safe send wiring (Step 3.1)', () => {
+  it('uses safe send helper instead of raw ws.send', () => {
+    expect(wsServerSource).toContain("from './lib/ws-safe-send'");
+    expect(wsServerSource).toContain('function wsSend(');
+    expect(wsServerSource).not.toMatch(/\bws\.send\(/);
+  });
+
+  it('broadcast and snapshot use isolated wsSend calls', () => {
+    expect(wsServerSource).toMatch(/wsSend\(ws, frameForSocket\(channel, entry, ws, filteredFrameMemo\), `broadcast:\$\{channel\}`/);
+    expect(wsServerSource).toMatch(/wsSend\(ws, frameForSocket\(channel, entry, ws, filteredFrameMemo\), `snapshot:\$\{channel\}`/);
+  });
+});
+
+describe('ws-server — socket cleanup wiring (Step 3.2)', () => {
+  it('uses shared idempotent cleanup for close and error', () => {
+    expect(wsServerSource).toContain("from './lib/ws-socket-cleanup'");
+    expect(wsServerSource).toContain('cleanupWsSocket(ws, cleanupState, wss.clients.size)');
+    expect(wsServerSource).not.toMatch(/ws\.on\('error'[\s\S]*?connectionTracker\.release/);
+  });
+});
+
+describe('ws-server — shutdown/lifecycle wiring (Step 3.3)', () => {
+  it('uses lifecycle helper and shutdown guard', () => {
+    expect(wsServerSource).toContain("from './lib/ws-lifecycle'");
+    expect(wsServerSource).toContain('const lifecycle = new WsLifecycle()');
+    expect(wsServerSource).toContain('if (shutdownPromise) return shutdownPromise;');
+    expect(wsServerSource).toContain('if (!lifecycle.beginShutdown()) return shutdownPromise ?? Promise.resolve();');
+  });
+
+  it('tracks periodic intervals and clears timers on shutdown', () => {
+    expect(wsServerSource).toContain("lifecycle.trackInterval(setInterval(");
+    expect(wsServerSource).toContain("lifecycle.trackTimeout(setTimeout(");
+    expect(wsServerSource).toContain('lifecycle.clearAllTimers();');
+    expect(wsServerSource).toContain('statsNotifyTimer = null;');
+    expect(wsServerSource).toContain('nodesNotifyTimer = null;');
+  });
+
+  it('guards periodic work and listener restart on shuttingDown', () => {
+    expect(wsServerSource).toContain("if (lifecycle.shuttingDown || broadcastTickInFlight) return;");
+    expect(wsServerSource).toContain("if (lifecycle.shuttingDown) return;");
+    expect(wsServerSource).toContain("if (lifecycle.shuttingDown || statsNotifyTimer) return;");
+    expect(wsServerSource).toContain("if (lifecycle.shuttingDown || snapshotRefresh) return;");
+  });
+
+  it('closes listener and prevents reconnect during shutdown', () => {
+    expect(wsServerSource).toContain('const clientToClose = listenClient;');
+    expect(wsServerSource).toContain('listenClient = null;');
+    expect(wsServerSource).toContain('clientToClose.removeAllListeners()');
+    expect(wsServerSource).toContain('await clientToClose.end()');
+  });
+
+  it('uses bounded shutdown and exits once via guarded timeout', () => {
+    expect(wsServerSource).toContain('WS_SHUTDOWN_TIMEOUT_MS');
+    expect(wsServerSource).toContain('runWithTimeout(shutdownPromise');
+    expect(wsServerSource).toContain("process.exit(result.status === 'timeout' ? 1 : 0);");
+  });
+
+  it('signal handlers route through shared shutdown', () => {
+    expect(wsServerSource).toContain("process.on('SIGTERM', () => { void shutdown('SIGTERM'); });");
+    expect(wsServerSource).toContain("process.on('SIGINT',  () => { void shutdown('SIGINT'); });");
+  });
+});

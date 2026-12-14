@@ -1,29 +1,16 @@
 import type { IncomingMessage } from 'http';
+import { resolveTrustedClientIpFromRequest } from './trusted-client-ip';
 
 /**
- * Client IP for the standalone WS servers (ethstats-server, ws-server) —
- * the http.IncomingMessage twin of lib/rate-limiter.getClientIP (#533).
+ * Client IP for the standalone WS servers (ethstats-server, ws-server).
  *
- * Trust only what OUR reverse proxy sets (#551): nginx sets
- * `X-Real-IP: $remote_addr` (the true peer) and APPENDS the real peer to
- * `X-Forwarded-For` ($proxy_add_x_forwarded_for). The FIRST XFF entry is
- * client-controlled — trusting it let ethstats clients persist arbitrary
- * victim IPs as their nodes.node_ip (publicly rendered on /stats) and
- * spoof every IP in the ingest/WS logs.
+ * Forwarded headers are trusted ONLY when BOTH are true:
+ * - the immediate TCP peer is in TRUSTED_PROXY_CIDRS, and
+ * - RATE_LIMIT_TRUST_PROXY_HOPS is configured (>= 1).
  *
- * Order: X-Real-IP (proxy-set) → LAST XFF entry (the one our proxy appended)
- * → socket address → 'unknown'.
+ * Otherwise forwarded headers are ignored and the socket remote address is used.
+ * This prevents direct/untrusted clients from spoofing X-Real-IP/XFF.
  */
 export function remoteIpFromRequest(req: IncomingMessage): string {
-  const realIp = req.headers['x-real-ip'];
-  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
-
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const parts = xff.split(',').map((p) => p.trim()).filter(Boolean);
-    const last = parts[parts.length - 1];
-    if (last) return last;
-  }
-
-  return req.socket.remoteAddress || 'unknown';
+  return resolveTrustedClientIpFromRequest(req).ip;
 }

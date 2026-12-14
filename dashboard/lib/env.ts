@@ -77,6 +77,9 @@ const envSchema = z.object({
   // Read directly via process.env in lib/rate-limiter.ts (not via this
   // parsed object), matching the other RATE_LIMIT_* entries above.
   RATE_LIMIT_TRUST_PROXY_HOPS: z.coerce.number().optional().default(0),
+  // Trusted proxy source CIDRs/IPs (comma-separated). Forwarded headers are
+  // trusted only when the immediate peer matches this list AND hops >= 1.
+  TRUSTED_PROXY_CIDRS: z.string().optional(),
 
   // Optional database pool — keep the dashboard process conservative so the
   // deployed stack (Next.js + WebSocket + ethstats + workers) stays
@@ -135,6 +138,8 @@ const envSchema = z.object({
   // Optional CORS
   CORS_ALLOWED_ORIGINS: z.string().optional(),
   ALLOWED_ORIGINS: z.string().optional(),
+  // WS origin allowlist (browser Origin header). Falls back to CORS_ALLOWED_ORIGINS.
+  WS_ALLOWED_ORIGINS: z.string().optional(),
 
   // Optional logging
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).optional().default('info'),

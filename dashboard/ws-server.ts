@@ -53,6 +53,10 @@ import { startMetricsHttpServer } from './lib/metrics-http';
 // __tests__/lib/ws-auth-policy.test.ts) so it can be verified without
 // spinning up this self-executing server.
 import { resolveWsAuthRequired } from './lib/ws-auth-policy';
+import { resolveWsOriginAllowed, resolveWsAllowedOriginsConfig } from './lib/ws-origin-policy';
+import { safeSend } from './lib/ws-safe-send';
+import { cleanupWsSocket } from './lib/ws-socket-cleanup';
+import { WsLifecycle, runWithTimeout } from './lib/ws-lifecycle';
 // #975: single hashing implementation for skynet.api_keys.key_hash — shared
 // with lib/auth.ts (REST) and lib/ethstats-auth.ts (ethstats hello).
 import { hashApiKey } from './lib/api-keys';
@@ -75,6 +79,18 @@ const DATABASE_URL = process.env.DATABASE_URL;
 // startup warning fired when the opt-out is ignored.
 const wsAuthResolution = resolveWsAuthRequired(process.env);
 const WS_AUTH_REQUIRED = wsAuthResolution.required; // Default to true
+// WS_ALLOWED_ORIGINS takes precedence; falls back to CORS_ALLOWED_ORIGINS.
+// Blank/whitespace values are treated as unset. Empty/unset => same-host
+// validation for browser Origin headers. Missing Origin is allowed for
+// non-browser clients.
+const WS_ALLOWED_ORIGINS = resolveWsAllowedOriginsConfig({
+  WS_ALLOWED_ORIGINS: process.env.WS_ALLOWED_ORIGINS,
+  CORS_ALLOWED_ORIGINS: process.env.CORS_ALLOWED_ORIGINS,
+});
+
+// Lifecycle/shutdown state (module scope so module-level helpers can guard).
+const lifecycle = new WsLifecycle();
+const WS_SHUTDOWN_TIMEOUT_MS = parseInt(process.env.WS_SHUTDOWN_TIMEOUT_MS || '10000', 10);
 
 // Channel visibility (#486). Public stats channels are open to anonymous
 // sockets (the /stats page needs them); ops channels require authentication.
@@ -133,6 +149,15 @@ function jsonLog(level: LogLevel, message: string, context?: Record<string, unkn
   process.stdout.write(JSON.stringify(entry) + '\n');
 }
 
+function wsSend(ws: HardenedWebSocket, data: string, label: string, terminateOnFailure = false): boolean {
+  return safeSend(ws, data, {
+    label,
+    remoteIp: safeForLog(ws.remoteIp),
+    terminateOnFailure,
+    log: (level, message, context) => jsonLog(level, message, context),
+  });
+}
+
 // =============================================================================
 // Extended socket type
 // =============================================================================
@@ -153,6 +178,7 @@ interface HardenedWebSocket extends WebSocket {
   // Connection tracking
   connectedAt: number;
   remoteIp: string;
+  cleanupDone?: boolean;
 }
 
 // =============================================================================
@@ -611,8 +637,9 @@ async function getConsensusSnapshot(): Promise<ConsensusSnapshot> {
 let lastConsensusKey = '';
 
 async function broadcastConsensusIfChanged(wss: WebSocketServer): Promise<void> {
+  if (lifecycle.shuttingDown) return;
   const snap = await getConsensusSnapshot();
-  if (snap.blockNumber === null) return;
+  if (lifecycle.shuttingDown || snap.blockNumber === null) return;
   const key = `${snap.blockNumber}:${snap.qcValid}:${snap.gapBlockDetected}:${snap.voteParticipationPercent}`;
   if (key === lastConsensusKey) return;
   lastConsensusKey = key;
@@ -681,6 +708,7 @@ function frameForSocket(
 }
 
 function broadcastToChannel(wss: WebSocketServer, channel: string, data: unknown, anonData?: unknown): void {
+  if (lifecycle.shuttingDown) return;
   const message: BroadcastMessage = {
     type: channel as BroadcastMessage['type'],
     data,
@@ -741,7 +769,7 @@ function broadcastToChannel(wss: WebSocketServer, channel: string, data: unknown
       return; // skip this client, don't block the loop
     }
 
-    ws.send(frameForSocket(channel, entry, ws, filteredFrameMemo));
+    wsSend(ws, frameForSocket(channel, entry, ws, filteredFrameMemo), `broadcast:${channel}`, true);
   });
 }
 
@@ -771,6 +799,7 @@ function buildBlocksDataReusingTopMiners(
 }
 
 async function broadcastUpdates(wss: WebSocketServer): Promise<void> {
+  if (lifecycle.shuttingDown) return;
   // R9: with no connected clients the 10s tick ran 7 DB queries forever for
   // zero consumers. Skip; the snapshot-refresh path re-primes the cache the
   // moment a subscriber appears.
@@ -815,6 +844,7 @@ async function broadcastUpdates(wss: WebSocketServer): Promise<void> {
  * fresh frame to serve; false means the caller should trigger a refresh.
  */
 function sendSnapshotToSocket(ws: HardenedWebSocket): boolean {
+  if (lifecycle.shuttingDown) return true;
   if (ws.readyState !== WebSocket.OPEN) return true;
   const subs = clientSubscriptions.get(ws);
   if (!subs || subs.size === 0) return true;
@@ -828,7 +858,9 @@ function sendSnapshotToSocket(ws: HardenedWebSocket): boolean {
     if (!PUBLIC_CHANNELS.has(channel) && !PRIVATE_CHANNELS.has(channel)) continue;
     const entry = lastChannelFrames.get(channel);
     if (entry && Date.now() - entry.at <= SNAPSHOT_FRESH_MS) {
-      ws.send(frameForSocket(channel, entry, ws, filteredFrameMemo));
+      if (!wsSend(ws, frameForSocket(channel, entry, ws, filteredFrameMemo), `snapshot:${channel}`, true)) {
+        // Failed send: skip this channel but keep evaluating others.
+      }
     } else {
       allFresh = false;
     }
@@ -840,7 +872,7 @@ function sendSnapshotToSocket(ws: HardenedWebSocket): boolean {
  * collapse onto a single broadcastUpdates run). */
 let snapshotRefresh: Promise<void> | null = null;
 function triggerSnapshotRefresh(wss: WebSocketServer): void {
-  if (snapshotRefresh) return;
+  if (lifecycle.shuttingDown || snapshotRefresh) return;
   snapshotRefresh = broadcastUpdates(wss)
     .catch((err) =>
       jsonLog('error', 'ws_snapshot_refresh_error', {
@@ -950,11 +982,11 @@ function applyAuthSuccess(wss: WebSocketServer, ws: HardenedWebSocket, auth: WsA
   });
   ws.allowedChannels.forEach((ch) => authSubs.add(ch));
   clientSubscriptions.set(ws, authSubs);
-  ws.send(JSON.stringify({
+  wsSend(ws, JSON.stringify({
     type: 'auth_success',
     data: { userId: auth.userId, channels: Array.from(ws.allowedChannels) },
     timestamp: new Date().toISOString(),
-  }));
+  }), 'auth_success');
   // R9: channels were just granted — serve their cached frames immediately
   // instead of waiting for the next tick.
   if (!sendSnapshotToSocket(ws)) triggerSnapshotRefresh(wss);
@@ -964,11 +996,11 @@ function sendAuthFailure(ws: HardenedWebSocket, reason?: string): void {
   if (reason) {
     jsonLog('warn', 'ws_auth_rejected', { remoteIp: safeForLog(ws.remoteIp), reason });
   }
-  ws.send(JSON.stringify({
+  wsSend(ws, JSON.stringify({
     type: 'error',
     data: { message: 'Invalid token' },
     timestamp: new Date().toISOString(),
-  }));
+  }), 'auth_failure');
   ws.close(1008, 'Invalid token');
 }
 
@@ -986,11 +1018,11 @@ async function handleClientMessage(wss: WebSocketServer, ws: HardenedWebSocket, 
     switch (data.type) {
       case 'auth': {
         if (!data.token) {
-          ws.send(JSON.stringify({
+          wsSend(ws, JSON.stringify({
             type: 'error',
             data: { message: 'Token required' },
             timestamp: new Date().toISOString(),
-          }));
+          }), 'auth_missing_token');
           return;
         }
         const auth = await authenticateWsKey(String(data.token));
@@ -1021,23 +1053,23 @@ async function handleClientMessage(wss: WebSocketServer, ws: HardenedWebSocket, 
         else if (chainFilter !== undefined) clientChainFilters.set(ws, chainFilter);
         if (denied.length > 0) {
           if (!ws.isAuthenticated && denied.some((ch) => PRIVATE_CHANNELS.has(ch))) {
-            ws.send(JSON.stringify({
+            wsSend(ws, JSON.stringify({
               type: 'auth_required',
               data: { message: 'Authentication required for private channels' },
               timestamp: new Date().toISOString(),
-            }));
+            }), 'subscribe_auth_required');
           }
-          ws.send(JSON.stringify({
+          wsSend(ws, JSON.stringify({
             type: 'error',
             data: { code: 'CHANNEL_DENIED', message: 'Channels not permitted for this credential', denied },
             timestamp: new Date().toISOString(),
-          }));
+          }), 'subscribe_denied');
         }
-        ws.send(JSON.stringify({
+        wsSend(ws, JSON.stringify({
           type: 'ack',
           data: { subscribed: Array.from(subs), chainId: clientChainFilters.get(ws) ?? null },
           timestamp: new Date().toISOString(),
-        }));
+        }), 'subscribe_ack');
         // R9: immediate snapshot for the newly-subscribed channels — kills
         // the 0-10s "lone spinner" first paint; a cache miss triggers one
         // coalesced refresh rather than a per-subscribe query storm.
@@ -1049,11 +1081,11 @@ async function handleClientMessage(wss: WebSocketServer, ws: HardenedWebSocket, 
           getConsensusSnapshot()
             .then((snap) => {
               if (snap.blockNumber !== null && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
+                wsSend(ws, JSON.stringify({
                   type: 'consensus',
                   data: snap,
                   timestamp: new Date().toISOString(),
-                }));
+                }), 'consensus_snapshot');
               }
             })
             .catch(() => { /* snapshot is best-effort */ });
@@ -1069,38 +1101,38 @@ async function handleClientMessage(wss: WebSocketServer, ws: HardenedWebSocket, 
 
       case 'action': {
         if (WS_AUTH_REQUIRED && !ws.isAuthenticated) {
-          ws.send(JSON.stringify({
+          wsSend(ws, JSON.stringify({
             type: 'auth_required',
             data: { message: 'Authentication required for actions' },
             timestamp: new Date().toISOString(),
-          }));
+          }), 'action_auth_required');
           return;
         }
         jsonLog('info', 'ws_action_received', {
           action: safeForLog(data.action),
           userId: safeForLog(ws.userId),
         });
-        ws.send(JSON.stringify({
+        wsSend(ws, JSON.stringify({
           type: 'ack',
           data: { action: data.action, status: 'queued' },
           timestamp: new Date().toISOString(),
-        }));
+        }), 'action_ack');
         break;
       }
 
       default:
-        ws.send(JSON.stringify({
+        wsSend(ws, JSON.stringify({
           type: 'error',
           data: { message: 'Unknown message type' },
           timestamp: new Date().toISOString(),
-        }));
+        }), 'unknown_message_type');
     }
   } catch {
-    ws.send(JSON.stringify({
+    wsSend(ws, JSON.stringify({
       type: 'error',
       data: { message: 'Invalid message format' },
       timestamp: new Date().toISOString(),
-    }));
+    }), 'invalid_message');
   }
 }
 
@@ -1167,6 +1199,45 @@ function main(): void {
   const wss = new WebSocketServer({
     port: WS_PORT,
     maxPayload: parseInt(process.env.WS_MAX_MSG_BYTES || '65536', 10),
+    verifyClient: (
+      { origin, req }: { origin: string; secure: boolean; req: import('http').IncomingMessage },
+      callback: (res: boolean, code?: number, message?: string) => void
+    ) => {
+      let done = false;
+      const finish = (allowed: boolean, code?: number, message?: string): void => {
+        if (done) return;
+        done = true;
+        callback(allowed, code, message);
+      };
+
+      try {
+        const decision = resolveWsOriginAllowed({
+          originHeader: origin,
+          hostHeader: req.headers.host,
+          configuredOrigins: WS_ALLOWED_ORIGINS,
+        });
+        if (!decision.allowed) {
+          jsonLog('warn', 'ws_origin_rejected', {
+            remoteIp: safeForLog(remoteIpFromRequest(req)),
+            origin: safeForLog(origin),
+            host: safeForLog(req.headers.host),
+            reason: decision.reason,
+          });
+          finish(false, 403, 'Forbidden');
+          return;
+        }
+        finish(true);
+      } catch (err) {
+        jsonLog('warn', 'ws_origin_rejected', {
+          remoteIp: safeForLog(remoteIpFromRequest(req)),
+          origin: safeForLog(origin),
+          host: safeForLog(req.headers.host),
+          reason: 'internal_error',
+          error: safeForLog(err instanceof Error ? err.message : String(err)),
+        });
+        finish(false, 403, 'Forbidden');
+      }
+    },
   });
 
   // --- Primitive 1: Heartbeat ---
@@ -1174,7 +1245,8 @@ function main(): void {
   // so the server is not blocked by a single setInterval sweep.
 
   // --- Primitive 3: Idle sweep ---
-  const idleSweep = setInterval(() => {
+  lifecycle.trackInterval(setInterval(() => {
+    if (lifecycle.shuttingDown) return;
     const now = Date.now();
     wss.clients.forEach((socket) => {
       const ws = socket as HardenedWebSocket;
@@ -1188,7 +1260,7 @@ function main(): void {
         ws.close(1000, 'Idle timeout');
       }
     });
-  }, IDLE_SWEEP_MS);
+  }, IDLE_SWEEP_MS));
 
   wss.on('connection', (socket, req) => {
     const ws = socket as HardenedWebSocket;
@@ -1267,11 +1339,11 @@ function main(): void {
           })
         );
     } else if (WS_AUTH_REQUIRED) {
-      ws.send(JSON.stringify({
+      wsSend(ws, JSON.stringify({
         type: 'auth_required',
         data: { message: 'Please authenticate with { type: "auth", token: "your-token" }' },
         timestamp: new Date().toISOString(),
-      }));
+      }), 'auth_required_prompt');
     }
 
     // Primitive 1: arm heartbeat for this client
@@ -1296,7 +1368,7 @@ function main(): void {
           remoteIp: safeForLog(ws.remoteIp),
           retryAfter: rate.retryAfter,
         });
-        ws.send(JSON.stringify({
+        wsSend(ws, JSON.stringify({
           type: 'error',
           data: {
             code: 'RATE_LIMITED',
@@ -1304,7 +1376,7 @@ function main(): void {
             retryAfter: rate.retryAfter,
           },
           timestamp: new Date().toISOString(),
-        }));
+        }), 'rate_limited');
         return;
       }
       handleClientMessage(wss, ws, message.toString()).catch((err) =>
@@ -1315,13 +1387,18 @@ function main(): void {
       );
     });
 
+    const cleanupState = {
+      clearHeartbeat,
+      clientSubscriptions,
+      clientChainFilters,
+      authenticatedClients,
+      connectionTracker,
+      setConnections: setWsConnections,
+    };
+
     ws.on('close', (code, reason) => {
-      clearHeartbeat(ws);
-      clientSubscriptions.delete(ws);
-      clientChainFilters.delete(ws);
-      authenticatedClients.delete(ws);
-      connectionTracker.release(ws.remoteIp);
-      const durationSeconds = Math.round((Date.now() - ws.connectedAt) / 1000);
+      const durationSeconds = Math.round((Date.now() - (ws.connectedAt || Date.now())) / 1000);
+      cleanupWsSocket(ws, cleanupState, wss.clients.size);
       // Primitive 5: structured close log
       jsonLog('info', 'ws_disconnected', {
         remoteIp: safeForLog(ws.remoteIp),
@@ -1330,19 +1407,14 @@ function main(): void {
         duration_seconds: durationSeconds,
         activeConnections: wss.clients.size,
       });
-      setWsConnections(wss.clients.size); // #501
     });
 
     ws.on('error', (error) => {
-      clearHeartbeat(ws);
-      clientSubscriptions.delete(ws);
-      clientChainFilters.delete(ws);
-      authenticatedClients.delete(ws);
-      // Primitive 5: structured error log
       jsonLog('error', 'ws_client_error', {
         remoteIp: safeForLog(ws.remoteIp),
         stack: safeForLog(error instanceof Error ? error.stack : String(error)),
       });
+      cleanupWsSocket(ws, cleanupState, wss.clients.size);
     });
 
     // R9: default subs (nodes/blocks) are already set — serve the cached
@@ -1357,17 +1429,18 @@ function main(): void {
   // #449: skip a tick while the previous broadcast is still running — the
   // fan-out issues 7 DB queries and a hung DB must not pile them up.
   let broadcastTickInFlight = false;
-  setInterval(() => {
-    if (broadcastTickInFlight) return;
+  lifecycle.trackInterval(setInterval(() => {
+    if (lifecycle.shuttingDown || broadcastTickInFlight) return;
     broadcastTickInFlight = true;
     broadcastUpdates(wss)
-      .catch((err) =>
+      .catch((err) => {
+        if (lifecycle.shuttingDown) return;
         jsonLog('error', 'ws_broadcast_error', {
           stack: safeForLog(err instanceof Error ? err.stack : String(err)),
-        })
-      )
+        });
+      })
       .finally(() => { broadcastTickInFlight = false; });
-  }, 2000);
+  }, 2000));
 
   // #690: who watches the watcher — sample the aggregate WS queue depth
   // (Σ bufferedAmount across all sockets) on every tick for the in-process
@@ -1380,10 +1453,12 @@ function main(): void {
   let selfMetricsMissingWarned = false;
   const SELF_METRICS_PUBLISH_INTERVAL_MS = 15_000;
   const publishWsSelfMetrics = async (queueDepthBytes: number, clients: number) => {
+    if (lifecycle.shuttingDown) return;
     const now = Date.now();
     if (now - selfMetricsPublishedAt < SELF_METRICS_PUBLISH_INTERVAL_MS) return;
     selfMetricsPublishedAt = now;
     try {
+      if (lifecycle.shuttingDown) return;
       await dbQuery(
         `INSERT INTO skynet.self_metrics (metric, value, detail, updated_at)
          VALUES ($1, $2, '{}'::jsonb, NOW()), ($3, $4, '{}'::jsonb, NOW())
@@ -1394,7 +1469,7 @@ function main(): void {
       );
       selfMetricsMissingWarned = false;
     } catch (err) {
-      if (!selfMetricsMissingWarned) {
+      if (!selfMetricsMissingWarned && !lifecycle.shuttingDown) {
         selfMetricsMissingWarned = true;
         jsonLog('warn', 'ws_self_metrics_unavailable', {
           error: safeForLog(err instanceof Error ? err.message : String(err)),
@@ -1402,14 +1477,15 @@ function main(): void {
       }
     }
   };
-  setInterval(() => {
+  lifecycle.trackInterval(setInterval(() => {
+    if (lifecycle.shuttingDown) return;
     let queueDepthBytes = 0;
     wss.clients.forEach((socket) => {
       queueDepthBytes += (socket as HardenedWebSocket).bufferedAmount || 0;
     });
     setWsQueueDepth(queueDepthBytes); // in-process Prometheus gauge (#690)
     publishWsSelfMetrics(queueDepthBytes, wss.clients.size).catch(() => {});
-  }, 2000);
+  }, 2000));
 
   // Realtime stats push (RT-SERVER-1): the ethstats ingest fires
   //   - pg_notify('stats_block', chainId)    for every genuinely new block
@@ -1421,18 +1497,22 @@ function main(): void {
   // REGION:stats-notify-schedulers:start
   let statsNotifyTimer: NodeJS.Timeout | null = null;
   const scheduleStatsRebroadcast = () => {
-    if (statsNotifyTimer) return;
-    statsNotifyTimer = setTimeout(() => {
+    if (lifecycle.shuttingDown || statsNotifyTimer) return;
+    statsNotifyTimer = lifecycle.trackTimeout(setTimeout(() => {
+      lifecycle.untrackTimeout(statsNotifyTimer);
       statsNotifyTimer = null;
+      if (lifecycle.shuttingDown) return;
       // R9: no consumers — skip the 3 view queries (block notifies keep
       // arriving ~every 2s regardless of whether anyone is watching).
       if (wss.clients.size === 0) return;
       (async () => {
+        if (lifecycle.shuttingDown) return;
         const [statsNodes, statsNetwork, statsCharts] = await Promise.all([
           getStatsNodes(),
           getStatsNetwork(),
           getStatsCharts(),
         ]);
+        if (lifecycle.shuttingDown) return;
         // #522: only push `blocks` here. The full fleet `nodes` payload
         // (~44 KB vs ~6 KB) already goes out on the 2s tick above; resending
         // it per block cost ~25 KB/s per client (~72% of WS egress) for
@@ -1440,12 +1520,13 @@ function main(): void {
         // RT-SERVER-2(b): topMiners reuses the <30s cached value instead of
         // being recomputed on every block.
         broadcastToChannel(wss, 'blocks', buildBlocksDataReusingTopMiners(statsCharts, statsNodes, statsNetwork));
-      })().catch((err) =>
+      })().catch((err) => {
+        if (lifecycle.shuttingDown) return;
         jsonLog('error', 'ws_stats_notify_error', {
           stack: safeForLog(err instanceof Error ? err.stack : String(err)),
-        })
-      );
-    }, 1);
+        });
+      });
+    }, 1));
   };
 
   // RT-SERVER-1: node updates arrive far more often than blocks, so this uses
@@ -1459,54 +1540,71 @@ function main(): void {
   let nodesNotifyTimer: NodeJS.Timeout | null = null;
   let nodesNotifyArmedAt = 0;
   const fireNodesRebroadcast = () => {
+    lifecycle.untrackTimeout(nodesNotifyTimer);
     nodesNotifyTimer = null;
+    if (lifecycle.shuttingDown) return;
     // Same no-consumer guard as the block path: node notifies keep arriving
     // regardless of whether anyone is watching.
     if (wss.clients.size === 0) return;
     (async () => {
+      if (lifecycle.shuttingDown) return;
       const [statsNodes, statsNetwork, managedNodeKeys] = await Promise.all([
         getStatsNodes(),
         getStatsNetwork(),
         getManagedNodeKeysCached(),
       ]);
+      if (lifecycle.shuttingDown) return;
       broadcastToChannel(
         wss,
         'nodes',
         buildNodesMessageData(statsNodes, statsNetwork, false, managedNodeKeys),
         buildNodesMessageData(statsNodes, statsNetwork, true, managedNodeKeys) // R9 anon variant: masked IPs
       );
-    })().catch((err) =>
+    })().catch((err) => {
+      if (lifecycle.shuttingDown) return;
       jsonLog('error', 'ws_node_notify_error', {
         stack: safeForLog(err instanceof Error ? err.stack : String(err)),
-      })
-    );
+      });
+    });
   };
   const scheduleNodesRebroadcast = () => {
+    if (lifecycle.shuttingDown) return;
     const now = Date.now();
     if (nodesNotifyTimer) {
       // Max wait reached — let the pending fire cover this notify.
       if (now - nodesNotifyArmedAt >= NODES_NOTIFY_MAX_WAIT_MS) return;
-      clearTimeout(nodesNotifyTimer);
+      nodesNotifyTimer = lifecycle.clearTrackedTimeout(nodesNotifyTimer);
     } else {
       nodesNotifyArmedAt = now;
     }
-    nodesNotifyTimer = setTimeout(fireNodesRebroadcast, NODES_NOTIFY_DEBOUNCE_MS);
+    nodesNotifyTimer = lifecycle.trackTimeout(setTimeout(fireNodesRebroadcast, NODES_NOTIFY_DEBOUNCE_MS));
   };
   // REGION:stats-notify-schedulers:end
 
+  let listenClient: Client | null = null;
   const startStatsListener = () => {
+    if (lifecycle.shuttingDown) return;
     // One dedicated LISTEN connection for BOTH stats channels — extended from
     // the original stats_block-only listener, not duplicated.
-    const listenClient = new Client({ connectionString: DB_URL });
+    const client = new Client({ connectionString: DB_URL });
+    listenClient = client;
     let restarting = false;
     const restart = (why: string) => {
+      if (lifecycle.shuttingDown) return;
       if (restarting) return;
       restarting = true;
       jsonLog('warn', 'ws_stats_listener_restart', { reason: why });
-      try { listenClient.end().catch(() => undefined); } catch { /* already closed */ }
-      setTimeout(startStatsListener, 5000);
+      try { client.end().catch(() => undefined); } catch { /* already closed */ }
+      if (listenClient === client) listenClient = null;
+      const restartTimer = setTimeout(() => {
+        lifecycle.untrackTimeout(restartTimer);
+        if (lifecycle.shuttingDown) return;
+        startStatsListener();
+      }, 5000);
+      lifecycle.trackTimeout(restartTimer);
     };
-    listenClient.on('notification', (msg) => {
+    client.on('notification', (msg) => {
+      if (lifecycle.shuttingDown) return;
       if (msg.channel === 'stats_node_update') scheduleNodesRebroadcast();
       else if (msg.channel === 'stats_block_live') {
         // Memory-only chain block: feed the in-memory ring, then rebroadcast.
@@ -1514,16 +1612,16 @@ function main(): void {
         scheduleStatsRebroadcast();
       } else scheduleStatsRebroadcast();
     });
-    listenClient.on('error', (err) =>
+    client.on('error', (err) =>
       restart(safeForLog(err instanceof Error ? err.message : String(err)))
     );
-    listenClient.on('end', () => restart('connection ended'));
-    listenClient
+    client.on('end', () => restart('connection ended'));
+    client
       .connect()
-      .then(() => listenClient.query('LISTEN stats_block'))
-      .then(() => listenClient.query('LISTEN stats_block_live'))
-      .then(() => listenClient.query('LISTEN stats_node_update'))
-      .then(() => jsonLog('info', 'ws_stats_listener_started', {}))
+      .then(() => { if (lifecycle.shuttingDown) return; return client.query('LISTEN stats_block'); })
+      .then(() => { if (lifecycle.shuttingDown) return; return client.query('LISTEN stats_block_live'); })
+      .then(() => { if (lifecycle.shuttingDown) return; return client.query('LISTEN stats_node_update'); })
+      .then(() => { if (!lifecycle.shuttingDown) jsonLog('info', 'ws_stats_listener_started', {}); })
       .catch((err) =>
         restart(safeForLog(err instanceof Error ? err.message : String(err)))
       );
@@ -1531,13 +1629,15 @@ function main(): void {
   startStatsListener();
 
   // Consensus war-room channel every 2 seconds (matches XDC block time)
-  setInterval(() => {
-    broadcastConsensusIfChanged(wss).catch((err) =>
+  lifecycle.trackInterval(setInterval(() => {
+    if (lifecycle.shuttingDown) return;
+    broadcastConsensusIfChanged(wss).catch((err) => {
+      if (lifecycle.shuttingDown) return;
       jsonLog('error', 'ws_consensus_broadcast_error', {
         stack: safeForLog(err instanceof Error ? err.stack : String(err)),
-      })
-    );
-  }, 2000);
+      });
+    });
+  }, 2000));
 
   jsonLog('info', 'ws_server_started', {
     port: WS_PORT,
@@ -1554,20 +1654,87 @@ function main(): void {
   });
 
   // Graceful shutdown
-  const shutdown = (signal: string) => {
-    jsonLog('info', 'ws_shutdown', { signal });
-    clearInterval(idleSweep);
-    wss.clients.forEach((s) => {
-      clearHeartbeat(s as HardenedWebSocket);
-      s.close(1001, 'Server shutting down');
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    if (!lifecycle.beginShutdown()) return shutdownPromise ?? Promise.resolve();
+
+    shutdownPromise = (async () => {
+      jsonLog('info', 'ws_shutdown_started', { signal, timeoutMs: WS_SHUTDOWN_TIMEOUT_MS });
+
+      // 1. Stop timers / prevent new periodic work.
+      lifecycle.clearAllTimers();
+      statsNotifyTimer = null;
+      nodesNotifyTimer = null;
+
+      // 2. Stop per-socket heartbeat timers before any awaited shutdown step.
+      for (const socket of Array.from(wss.clients)) {
+        try { clearHeartbeat(socket as HardenedWebSocket); } catch { /* ignore */ }
+      }
+
+      // 3. Stop PG listener and prevent reconnection.
+      const clientToClose = listenClient;
+      listenClient = null;
+      if (clientToClose) {
+        try { clientToClose.removeAllListeners(); } catch { /* ignore */ }
+        try { await clientToClose.end(); } catch (err) {
+          jsonLog('warn', 'ws_shutdown_listener_close_error', {
+            error: safeForLog(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      }
+
+      // 4. Stop accepting new WS connections.
+      const wssClosed = new Promise<void>((resolve) => {
+        try {
+          wss.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+
+      // 5. Close connected clients (best effort).
+      for (const socket of Array.from(wss.clients)) {
+        const ws = socket as HardenedWebSocket;
+        try {
+          ws.close(1001, 'Server shutting down');
+        } catch {
+          try { ws.terminate(); } catch { /* ignore */ }
+        }
+      }
+
+      // 6. Wait for WS server close.
+      await wssClosed;
+
+      // 7. Close DB pool.
+      try {
+        await pool.end();
+      } catch (err) {
+        jsonLog('warn', 'ws_shutdown_pool_close_error', {
+          error: safeForLog(err instanceof Error ? err.message : String(err)),
+        });
+      }
+
+      jsonLog('info', 'ws_shutdown_complete', { signal });
+    })();
+
+    void runWithTimeout(shutdownPromise, WS_SHUTDOWN_TIMEOUT_MS, () => {
+      jsonLog('error', 'ws_shutdown_timeout', { signal, timeoutMs: WS_SHUTDOWN_TIMEOUT_MS });
+    }).then((result) => {
+      process.exit(result.status === 'timeout' ? 1 : 0);
+    }).catch((err) => {
+      jsonLog('error', 'ws_shutdown_error', {
+        signal,
+        stack: safeForLog(err instanceof Error ? err.stack : String(err)),
+      });
+      process.exit(1);
     });
-    wss.close(() => {
-      pool.end().then(() => process.exit(0)).catch(() => process.exit(1));
-    });
+
+    return shutdownPromise;
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT',  () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGINT',  () => { void shutdown('SIGINT'); });
 }
 
 main();
